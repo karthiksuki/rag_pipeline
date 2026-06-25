@@ -19,10 +19,9 @@ class AnswerCache:
         self.redis_client: redis.Redis | None = None
         self.sqlite_path = sqlite_path
 
+        self._init_sqlite()
         if redis_url:
             self.redis_client = redis.from_url(redis_url, decode_responses=True)
-        else:
-            self._init_sqlite()
 
     def make_key(self, question: str, document_id: str | None, top_k: int) -> str:
         normalized = " ".join(question.lower().split())
@@ -34,9 +33,26 @@ class AnswerCache:
 
     def get(self, key: str) -> dict[str, Any] | None:
         if self.redis_client:
-            value = self.redis_client.get(key)
-            return json.loads(value) if value else None
+            try:
+                value = self.redis_client.get(key)
+                return json.loads(value) if value else None
+            except redis.RedisError:
+                return self._get_sqlite(key)
 
+        return self._get_sqlite(key)
+
+    def set(self, key: str, value: dict[str, Any]) -> None:
+        serialized = json.dumps(value)
+        if self.redis_client:
+            try:
+                self.redis_client.setex(key, self.ttl_seconds, serialized)
+                return
+            except redis.RedisError:
+                pass
+
+        self._set_sqlite(key, serialized)
+
+    def _get_sqlite(self, key: str) -> dict[str, Any] | None:
         with sqlite3.connect(self.sqlite_path) as connection:
             row = connection.execute(
                 "SELECT value, expires_at FROM answer_cache WHERE key = ?",
@@ -52,12 +68,7 @@ class AnswerCache:
 
             return json.loads(value)
 
-    def set(self, key: str, value: dict[str, Any]) -> None:
-        serialized = json.dumps(value)
-        if self.redis_client:
-            self.redis_client.setex(key, self.ttl_seconds, serialized)
-            return
-
+    def _set_sqlite(self, key: str, serialized: str) -> None:
         expires_at = int(time.time() + self.ttl_seconds)
         with sqlite3.connect(self.sqlite_path) as connection:
             connection.execute(
